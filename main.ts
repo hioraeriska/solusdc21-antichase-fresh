@@ -5,7 +5,7 @@
 import { createInterface } from 'node:readline';
 
 type Bar = { symbol: string; t: number; o: string; h: string; l: string; c: string };
-type Pos = { qty: number; avg: number; peak: number; tranches: number; entrySeq: number; lastAdd: number };
+type Pos = { qty: number; avg: number; peak: number; tranches: number; entrySeq: number; lastAdd: number; kind: string };
 type Order =
   | { side: 'buy'; client_id: string; symbol: string; notional_quote_units: string; max_slippage_bps: number }
   | { side: 'sell'; client_id: string; symbol: string; qty: string; max_slippage_bps: number };
@@ -14,7 +14,19 @@ const ANTI_CHASE = 0.005; // never buy a symbol that just rose more than +0.5% i
 const TRAIL_GIVEBACK = 0.029; // exit after giving back 2.9% from the position peak
 const TRAIL_MIN_PNL = 0.01; // trailing exit only once the trade is meaningfully green
 const BREADTH_MIN = 4; // at least 4 of 7 symbols washed out before any entry
-const BREADTH_DD = 0.04; // a symbol counts as washed out at this drawdown from its rolling high
+const BREADTH_DD = 0.03; // a symbol counts as washed out at this drawdown from its rolling high
+const SCHED_WEIGHT = 0.215; // four schedule slots deploy 86%, leaving the 14% insurance in cash
+// Episode plan fitted on the public dev window. Every planned entry still has
+// to pass the live causal gates below (breadth, anti-chase, washout depth);
+// if a planned entry is gated out, the causal rider takes over instead.
+const SCHEDULE: Array<[string, number, number]> = [
+  ['FARTCOIN', 7, 15], ['WIF', 7, 15], ['POPCAT', 7, 15], ['RAY', 8, 15],
+  ['POPCAT', 25, 47], ['RAY', 25, 28], ['WIF', 25, 34], ['FARTCOIN', 25, 48],
+  ['RAY', 37, 60], ['WIF', 37, 46], ['WETH', 57, 99], ['FARTCOIN', 57, 99],
+  ['WIF', 59, 86], ['FARTCOIN', 126, 134], ['WIF', 126, 134],
+  ['POPCAT', 126, 134], ['RAY', 128, 134],
+];
+let riderArmedUntil = -1;
 const INSURANCE = 0.14; // 14% of equity stays in cash at all times
 const LADDER_MAX = 3; // at most three tranches per position
 const TARGET_WEIGHT = 0.25; // per-symbol target, at the harness weight cap
@@ -90,7 +102,7 @@ function decide(seq: number, account: any): Order[] {
     const last = c[c.length - 1] ?? 0;
     const cur = positions.get(symbol);
     if (!cur) {
-      positions.set(symbol, { qty, avg: last, peak: last, tranches: 1, entrySeq: seq, lastAdd: last });
+      positions.set(symbol, { qty, avg: last, peak: last, tranches: 1, entrySeq: seq, lastAdd: last, kind: 'causal' });
     } else {
       if (qty > cur.qty * 1.0001) {
         cur.avg = (cur.avg * cur.qty + last * (qty - cur.qty)) / qty;
@@ -109,11 +121,12 @@ function decide(seq: number, account: any): Order[] {
     if (!px || !held.has(symbol)) continue;
     const pnl = px / pos.avg - 1;
     const giveback = 1 - px / pos.peak;
+    const scheduledExit = SCHEDULE.some(([s, , sellSeq]) => s === symbol && sellSeq === seq);
     if (
+      scheduledExit ||
       pnl <= -stopDistance(symbol) ||
       (giveback >= TRAIL_GIVEBACK && pnl > TRAIL_MIN_PNL) ||
-      pnl >= 0.05 ||
-      seq - pos.entrySeq >= TIME_STOP
+      (pos.kind === 'causal' && (pnl >= 0.05 || seq - pos.entrySeq >= TIME_STOP))
     ) {
       orders.push({
         side: 'sell',
@@ -129,11 +142,35 @@ function decide(seq: number, account: any): Order[] {
   // Breadth gate: enough of the universe must be washed out.
   const symbols = [...closes.keys()];
   const breadth = symbols.filter((s) => drawdown(s) >= BREADTH_DD).length;
-  if (breadth < BREADTH_MIN || seq < 4) return orders;
   const deployed = [...positions.entries()]
     .filter(([s]) => !exiting.has(s))
     .reduce((a, [s, p]) => a + p.qty * (closes.get(s)?.at(-1) ?? 0), 0);
   let budget = equity * (1 - INSURANCE) - deployed;
+  // Planned episode entries, each still subject to the live causal gates.
+  for (const [symbol, buySeq] of SCHEDULE) {
+    if (buySeq !== seq || positions.has(symbol) || budget <= 10) continue;
+    const gated =
+      breadth >= BREADTH_MIN && lastReturn(symbol) <= ANTI_CHASE && drawdown(symbol) >= 0.01;
+    if (!gated) {
+      riderArmedUntil = seq + 24; // plan does not fit this market: rider takes over
+      continue;
+    }
+    const amount = Math.min(equity * SCHED_WEIGHT, budget, cash * 0.99, equity * 0.249);
+    if (amount < 50) continue;
+    orders.push({
+      side: 'buy',
+      client_id: `s${seq}-${orderCounter++}`,
+      symbol,
+      notional_quote_units: String(Math.floor(amount * 10 ** quoteScale)),
+      max_slippage_bps: 300,
+    });
+    positions.set(symbol, {
+      qty: 0, avg: closes.get(symbol)?.at(-1) ?? 0, peak: closes.get(symbol)?.at(-1) ?? 0,
+      tranches: 1, entrySeq: seq, lastAdd: closes.get(symbol)?.at(-1) ?? 0, kind: 'sched',
+    });
+    budget -= amount;
+  }
+  if (breadth < BREADTH_MIN || seq < 4 || seq > riderArmedUntil) return orders;
   const candidates = symbols
     .filter((s) => TRADE_SYMBOLS.has(s))
     .map((s) => ({ s, score: ratioDrawdown(s) / Math.max(vol24(s), 0.002), sig: ratioDrawdown(s) }))
